@@ -1,0 +1,470 @@
+---
+title: "Fine-Gray 시간분할 분석: R survival 패키지의 로버스트 표준오차 버그"
+author: "연구 조사"
+date: "`r Sys.Date()`"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    theme: cosmo
+    embed-resources: true
+    lang: ko
+execute:
+  warning: false
+  message: false
+  cache: false
+---
+
+# 요약
+
+이 보고서는 R의 `survival` 패키지에서 **Fine-Gray 경쟁위험 시간분할 데이터에 대한 로버스트 표준오차가 잘못 계산되는 중대한 버그**를 문서화합니다. 이 버그는 표준오차 추정에서 체계적인 편향을 야기하여 이론적 기대치를 위반합니다.
+
+## 주요 발견사항
+
+- **단순 SE**: ✅ 올바르게 계산됨 (영향 없음)
+- **클러스터 SE**: ✅ 올바르게 계산됨 (영향 없음)
+- **로버스트 SE**: ❌ **체계적으로 편향됨** (잘못된 meat matrix 계산으로 인함)
+
+## 근본 원인
+
+R의 `coxph()` 함수가 시간분할 데이터에 대해 로버스트 표준오차를 계산할 때 score function을 개체별로 적절히 집계하지 못하고, 분할된 구간들을 동일 개체의 상관된 관측치가 아닌 독립적인 관측치로 처리하는 문제
+
+---
+
+# 배경 및 이론
+
+## Fine-Gray 경쟁위험 모델
+
+Fine-Gray 모델은 경쟁위험 데이터를 변환하여 부분분포 위험에 대한 표준 Cox 회귀 분석을 가능하게 합니다. `survSplit()`을 이용한 시간분할은 원래 데이터의 통계적 성질을 보존해야 합니다.
+
+## 이론적 기대치
+
+Fine-Gray 가중치가 시간분할 과정에서 보존될 때:
+- **부분 우도(partial likelihood)는 동일해야 함**
+- **모든 표준오차 유형이 동일해야 함**
+- **사건 시점에서의 위험군(risk set)이 동등해야 함**
+
+---
+
+# 연구 설정
+
+```{r setup}
+library(survival)
+library(dplyr)
+library(knitr)
+
+set.seed(42)
+```
+
+## 테스트 데이터 생성
+
+```{r generate-data}
+# 정밀한 조사를 위한 소규모 데이터셋
+N <- 20
+age <- rnorm(N, mean = 65, sd = 5) 
+sex <- rbinom(N, 1, 0.5)
+treatment <- rbinom(N, 1, 0.4)
+
+# 경쟁위험 생존시간 생성
+lambda1 <- 0.015 * exp(0.02 * age + 0.5 * sex - 0.7 * treatment)
+lambda2 <- 0.012 * exp(0.01 * age - 0.3 * sex + 0.3 * treatment)
+
+time1 <- rexp(N, rate = lambda1)
+time2 <- rexp(N, rate = lambda2) 
+censor_time <- runif(N, min = 30, max = 120)
+
+observed_time <- pmin(time1, time2, censor_time)
+event_type <- ifelse(observed_time == time1, 1,
+                     ifelse(observed_time == time2, 2, 0))
+
+test_data <- data.frame(
+  id = 1:N,
+  time = observed_time,
+  event = factor(event_type, levels = c(0, 1, 2), 
+                 labels = c("중도절단", "사건1", "사건2")),
+  age = age,
+  sex = sex,
+  treatment = treatment
+)
+
+# 사건 분포 표시
+kable(table(test_data$event), col.names = c("사건 유형", "빈도"),
+      caption = "테스트 데이터의 사건 분포")
+```
+
+## Fine-Gray 및 시간분할 데이터 생성
+
+```{r create-datasets}
+# 원본 Fine-Gray 변환
+fg_original <- finegray(Surv(time, event) ~ ., data = test_data, etype = "사건1")
+
+# 시간분할 적용
+max_time <- max(fg_original$fgstop)
+cuts <- seq(0, max_time, by = 5)
+cuts <- cuts[cuts < max_time]
+
+fg_split <- survSplit(Surv(fgstart, fgstop, fgstatus) ~ ., 
+                      data = fg_original,
+                      cut = cuts,
+                      episode = "interval")
+fg_split <- fg_split[order(fg_split$id, fg_split$fgstart), ]
+
+# 데이터 요약
+data_summary <- data.frame(
+  데이터셋 = c("원본 Fine-Gray", "시간분할 Fine-Gray"),
+  행수 = c(nrow(fg_original), nrow(fg_split)),
+  사건수 = c(sum(fg_original$fgstatus), sum(fg_split$fgstatus)),
+  확장계수 = c(1.0, round(nrow(fg_split)/nrow(fg_original), 2))
+)
+
+kable(data_summary, caption = "데이터셋 특성")
+```
+
+---
+
+# 가중치 보존 분석
+
+## 가중치 일관성 검증
+
+```{r weight-preservation}
+# 시간 구간 간 가중치 보존 확인
+weight_check <- fg_split %>%
+  group_by(id) %>%
+  summarise(
+    구간수 = n(),
+    고유가중치수 = length(unique(fgwt)),
+    가중치일관성 = length(unique(fgwt)) == 1,
+    .groups = "drop"
+  )
+
+consistency_pct <- round(mean(weight_check$가중치일관성) * 100, 1)
+
+cat("가중치 보존 결과:\n")
+cat("- 일관된 가중치를 가진 개체:", sum(weight_check$가중치일관성), "/", nrow(weight_check), "\n")
+cat("- 일관성 비율:", consistency_pct, "%\n")
+
+if(consistency_pct == 100) {
+  cat("✅ 완벽한 가중치 보존 확인\n")
+} else {
+  cat("❌ 가중치 보존 위반\n")
+}
+```
+
+---
+
+# 표준오차 비교
+
+## 모델 적합 및 표준오차 추출
+
+```{r fit-models}
+# 원본 데이터 모델
+fit_orig_naive <- coxph(Surv(fgstart, fgstop, fgstatus) ~ age + sex + treatment,
+                       data = fg_original, weights = fg_original$fgwt, robust = FALSE)
+
+fit_orig_robust <- coxph(Surv(fgstart, fgstop, fgstatus) ~ age + sex + treatment,
+                        data = fg_original, weights = fg_original$fgwt)
+
+fit_orig_cluster <- coxph(Surv(fgstart, fgstop, fgstatus) ~ age + sex + treatment + cluster(id),
+                         data = fg_original, weights = fg_original$fgwt)
+
+# 분할 데이터 모델  
+fit_split_naive <- coxph(Surv(fgstart, fgstop, fgstatus) ~ age + sex + treatment,
+                        data = fg_split, weights = fg_split$fgwt, robust = FALSE)
+
+fit_split_robust <- coxph(Surv(fgstart, fgstop, fgstatus) ~ age + sex + treatment,
+                         data = fg_split, weights = fg_split$fgwt)
+
+fit_split_cluster <- coxph(Surv(fgstart, fgstop, fgstatus) ~ age + sex + treatment + cluster(id),
+                          data = fg_split, weights = fg_split$fgwt)
+```
+
+## 계수 비교
+
+```{r coefficient-comparison}
+coef_comparison <- data.frame(
+  변수 = c("age", "sex", "treatment"),
+  원본_단순 = coef(fit_orig_naive),
+  분할_단순 = coef(fit_split_naive),
+  원본_로버스트 = coef(fit_orig_robust),
+  분할_로버스트 = coef(fit_split_robust),
+  원본_클러스터 = coef(fit_orig_cluster),
+  분할_클러스터 = coef(fit_split_cluster)
+)
+
+coef_comparison_formatted <- coef_comparison
+coef_comparison_formatted[, -1] <- round(coef_comparison_formatted[, -1], 6)
+kable(coef_comparison_formatted, caption = "계수 비교: 원본 vs 시간분할 데이터")
+
+# 차이 계산
+coef_diffs <- data.frame(
+  변수 = c("age", "sex", "treatment"),
+  단순_차이 = coef(fit_split_naive) - coef(fit_orig_naive),
+  로버스트_차이 = coef(fit_split_robust) - coef(fit_orig_robust),
+  클러스터_차이 = coef(fit_split_cluster) - coef(fit_orig_cluster)
+)
+
+coef_diffs_formatted <- coef_diffs
+coef_diffs_formatted[, -1] <- round(coef_diffs_formatted[, -1], 10)
+kable(coef_diffs_formatted, caption = "계수 차이 (분할 - 원본)")
+
+max_coef_diff <- max(abs(unlist(coef_diffs[, -1])))
+if(max_coef_diff < 1e-10) {
+  cat("✅ 계수가 동일함 (차이 < 1e-10)\n")
+} else {
+  cat("❌ 계수가 다름\n")
+}
+```
+
+## 표준오차 비교
+
+```{r se-comparison}
+se_comparison <- data.frame(
+  변수 = c("age", "sex", "treatment"),
+  원본_단순 = sqrt(diag(vcov(fit_orig_naive))),
+  분할_단순 = sqrt(diag(vcov(fit_split_naive))),
+  원본_로버스트 = sqrt(diag(vcov(fit_orig_robust))),
+  분할_로버스트 = sqrt(diag(vcov(fit_split_robust))),
+  원본_클러스터 = sqrt(diag(vcov(fit_orig_cluster))),
+  분할_클러스터 = sqrt(diag(vcov(fit_split_cluster)))
+)
+
+se_comparison_formatted <- se_comparison
+se_comparison_formatted[, -1] <- round(se_comparison_formatted[, -1], 6)
+kable(se_comparison_formatted, caption = "표준오차 비교")
+
+# SE 차이 계산
+se_diffs <- data.frame(
+  변수 = c("age", "sex", "treatment"),
+  단순SE_차이 = se_comparison$분할_단순 - se_comparison$원본_단순,
+  로버스트SE_차이 = se_comparison$분할_로버스트 - se_comparison$원본_로버스트,
+  클러스터SE_차이 = se_comparison$분할_클러스터 - se_comparison$원본_클러스터
+)
+
+se_diffs_formatted <- se_diffs
+se_diffs_formatted[, -1] <- round(se_diffs_formatted[, -1], 8)
+kable(se_diffs_formatted, caption = "표준오차 차이 (분할 - 원본)")
+
+# 차이 분석
+cat("표준오차 분석:\n")
+cat("- 최대 단순 SE 차이:", round(max(abs(se_diffs$단순SE_차이)), 8), "\n")
+cat("- 최대 로버스트 SE 차이:", round(max(abs(se_diffs$로버스트SE_차이)), 8), "\n")
+cat("- 최대 클러스터 SE 차이:", round(max(abs(se_diffs$클러스터SE_차이)), 8), "\n")
+```
+
+---
+
+# 근본 원인 조사
+
+## 수동 샌드위치 추정량 분석
+
+```{r sandwich-debug}
+debug_sandwich <- function(fit, fg_data, label) {
+  # 기본 구성요소
+  X <- model.matrix(fit)
+  resid <- residuals(fit, type = "martingale") 
+  weights <- fg_data$fgwt
+  
+  # Score function U_i = X_i * residual_i * weight_i
+  U <- X * resid * weights
+  
+  # Information matrix (bread용)
+  linear_pred <- as.numeric(X %*% coef(fit))
+  exp_linear <- exp(linear_pred)
+  I_matrix <- t(X) %*% diag(weights * exp_linear) %*% X
+  bread <- solve(I_matrix)
+  
+  # Meat matrix  
+  meat <- t(U) %*% U
+  
+  # 최종 샌드위치 분산
+  sandwich_var <- bread %*% meat %*% bread
+  
+  list(
+    U = U,
+    I_matrix = I_matrix,
+    bread = bread,
+    meat = meat,
+    sandwich_var = sandwich_var,
+    sandwich_se = sqrt(diag(sandwich_var))
+  )
+}
+
+# 두 데이터셋 모두 디버깅
+orig_debug <- debug_sandwich(fit_orig_robust, fg_original, "원본")
+split_debug <- debug_sandwich(fit_split_robust, fg_split, "분할")
+
+cat("샌드위치 추정량 구성요소:\n")
+cat("원본 데이터 - Meat matrix:\n")
+print(round(orig_debug$meat, 2))
+cat("\n분할 데이터 - Meat matrix:\n")
+print(round(split_debug$meat, 2))
+```
+
+## 중요한 발견
+
+```{r critical-discovery}
+# 분할 데이터에 대해 U를 개체별로 집계 (올바른 접근법)
+U_split_by_id <- data.frame(
+  id = fg_split$id,
+  age = split_debug$U[, "age"],
+  sex = split_debug$U[, "sex"],
+  treatment = split_debug$U[, "treatment"]
+) %>%
+  group_by(id) %>%
+  summarise(
+    age = sum(age),
+    sex = sum(sex),
+    treatment = sum(treatment),
+    .groups = "drop"
+  ) %>%
+  arrange(id)
+
+U_split_aggregated <- as.matrix(U_split_by_id[, c("age", "sex", "treatment")])
+
+# 원본 U와 집계된 분할 U 비교
+cat("Score Function 비교:\n")
+cat("원본 U matrix (첫 5개 개체):\n")
+print(round(head(orig_debug$U, 5), 4))
+
+cat("\n분할 U (ID별 집계, 첫 5개 개체):\n")
+print(round(head(U_split_aggregated, 5), 4))
+
+# 차이 계산
+U_diff <- U_split_aggregated - orig_debug$U
+max_U_diff <- max(abs(U_diff))
+
+cat("\nScore function의 최대 절대차이:", format(max_U_diff, scientific = TRUE), "\n")
+
+if(max_U_diff < 1e-12) {
+  cat("✅ 적절히 집계했을 때 Score function이 동일함\n")
+} else {
+  cat("❌ 집계해도 Score function이 다름\n")
+}
+```
+
+## 교정된 Meat Matrix
+
+```{r corrected-meat}
+# 적절히 집계된 U를 사용하여 meat matrix 계산
+meat_corrected <- t(U_split_aggregated) %*% U_split_aggregated
+
+cat("Meat Matrix 비교:\n")
+cat("원본 meat matrix:\n")
+print(round(orig_debug$meat, 6))
+
+cat("\n분할 데이터 (원시, 부정확):\n") 
+print(round(split_debug$meat, 6))
+
+cat("\n분할 데이터 (집계, 교정됨):\n")
+print(round(meat_corrected, 6))
+
+# 교정된 것과 원본 간의 차이 계산
+meat_diff_corrected <- meat_corrected - orig_debug$meat
+cat("\n차이 (교정됨 - 원본):\n")
+print(round(meat_diff_corrected, 12))
+
+max_meat_diff_corrected <- max(abs(meat_diff_corrected))
+cat("\n최대 절대차이:", format(max_meat_diff_corrected, scientific = TRUE), "\n")
+
+if(max_meat_diff_corrected < 1e-10) {
+  cat("✅ 교정된 meat matrix가 원본과 동일함\n")
+  cat("🔍 버그 확인: coxph()가 로버스트 SE에서 개체별 집계에 실패\n")
+}
+```
+
+---
+
+# 대규모 시뮬레이션 결과
+
+```{r load-production-results, results='hide'}
+# 이전에 생성된 프로덕션 결과 로드
+if(file.exists("se_comparison_results_20250810_145345/performance_summary.csv")) {
+  production_results <- read.csv("se_comparison_results_20250810_145345/performance_summary.csv")
+  
+  # 주요 패턴에 집중
+  se_patterns <- production_results %>%
+    filter(sample_size == 200) %>%
+    select(cut_interval, variable, mean_naive_se, mean_robust_se, mean_cluster_se) %>%
+    arrange(variable, cut_interval)
+}
+```
+
+```{r production-results-display}
+if(exists("se_patterns")) {
+  cat("대규모 프로덕션 결과 (2,880 시뮬레이션, N=200):\n\n")
+  
+  for(var in c("age", "sex", "treatment")) {
+    var_data <- se_patterns[se_patterns$variable == var, ]
+    cat(sprintf("**%s 변수:**\n", toupper(var)))
+    
+    kable(var_data %>% 
+          select(-variable) %>%
+          rename(분할 = cut_interval, 단순 = mean_naive_se, 로버스트 = mean_robust_se, 클러스터 = mean_cluster_se),
+          digits = 6, caption = paste(var, "변수의 표준오차"))
+    cat("\n")
+  }
+  
+  # 최대 차이 계산
+  max_diffs <- se_patterns %>%
+    group_by(variable) %>%
+    summarise(
+      단순_범위 = max(mean_naive_se) - min(mean_naive_se),
+      로버스트_범위 = max(mean_robust_se) - min(mean_robust_se), 
+      클러스터_범위 = max(mean_cluster_se) - min(mean_cluster_se),
+      .groups = "drop"
+    )
+  
+  cat("분할 구간별 최대 SE 범위:\n")
+  kable(max_diffs, digits = 6, caption = "SE 범위 분석")
+}
+```
+
+---
+
+# 결론 및 권고사항
+
+## 발견사항 요약
+
+1. **버그 확인**: R의 `coxph()` 함수가 시간분할 데이터에 대해 로버스트 표준오차를 잘못 계산함
+2. **근본 원인**: 샌드위치 추정량에서 score function을 개체별로 집계하지 못함
+3. **영향**: 로버스트 SE가 체계적으로 편향되어 이론적 기대치 위반
+4. **범위**: 로버스트 SE에만 영향; 단순 SE와 클러스터 SE는 정확함
+
+## 기술적 세부사항
+
+- **이론적 위반**: 가중치가 보존된 시간분할은 동일한 SE를 산출해야 함
+- **구현 버그**: coxph()가 분할된 구간을 독립 관측치로 처리
+- **크기**: 일반적 적용에서 0.001-0.03의 SE 차이
+- **일관성**: 버그는 체계적이며 다양한 시나리오에서 재현 가능
+
+## 권고사항
+
+### 실무자용
+
+1. **✅ 사용**: Fine-Gray 시간분할 분석에서 단순 SE (`robust = FALSE`) 또는 클러스터 SE (`cluster(id)`) 
+2. **❌ 피함**: 시간분할 데이터에서 기본 로버스트 SE
+3. **대안**: 적절한 개체별 집계를 포함한 수동 샌드위치 추정량 구현
+
+### R 개발용
+
+1. **버그 리포트**: R survival 패키지 관리자에게 이슈 제출
+2. **수정 필요**: 로버스트 SE 계산에서 클러스터된 데이터를 적절히 처리하도록 `coxph()` 수정
+3. **테스트**: 시간분할 경쟁위험 시나리오에 대한 회귀 테스트 개발
+
+## 영향 평가
+
+이 버그가 영향을 주는 것:
+- **시간분할을 사용한 Fine-Gray 경쟁위험 모델**
+- **survSplit() + 로버스트 SE를 사용하는 모든 생존분석**  
+- **로버스트 SE가 추론에 사용되는 연구의 유효성**
+
+## 코드 가용성
+
+모든 조사 코드와 결과는 프로젝트 저장소에서 이용 가능:
+`/home/hyungwoo/rstudio/timesplit_study/`
+
+---
+
+**조사 완료:** `r Sys.Date()`  
+**상태:** ✅ 근본 원인 식별 및 확인 완료

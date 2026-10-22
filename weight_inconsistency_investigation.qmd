@@ -1,0 +1,396 @@
+---
+title: "Fine-Gray 시간분할에서 가중치 불일치 현상 조사"
+author: "연구 조사팀"
+date: "`r Sys.Date()`"
+format: 
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    theme: cosmo
+    embed-resources: true
+    lang: ko
+    number-sections: true
+execute:
+  warning: false
+  message: false
+  cache: false
+---
+
+# 문제 상황
+
+이전 분석에서 **가중치 일관성이 74%**로 나왔는데, 이는 이론적으로 **100%**여야 합니다. Fine-Gray 가중치는 `survSplit()` 과정에서 보존되어야 하기 때문입니다. 
+
+이 문제를 자세히 조사해보겠습니다.
+
+```{r setup}
+library(survival)
+library(dplyr)
+library(knitr)
+
+set.seed(42)
+```
+
+# 테스트 데이터 재생성
+
+```{r generate-data}
+# 동일한 조건으로 데이터 생성
+N <- 100
+age <- rnorm(N, mean = 65, sd = 5) 
+sex <- rbinom(N, 1, 0.5)
+treatment <- rbinom(N, 1, 0.4)
+
+lambda1 <- 0.015 * exp(0.02 * age + 0.5 * sex - 0.7 * treatment)
+lambda2 <- 0.012 * exp(0.01 * age - 0.3 * sex + 0.3 * treatment)
+
+time1 <- rexp(N, rate = lambda1)
+time2 <- rexp(N, rate = lambda2) 
+censor_time <- runif(N, min = 30, max = 120)
+
+observed_time <- pmin(time1, time2, censor_time)
+event_type <- ifelse(observed_time == time1, 1,
+                     ifelse(observed_time == time2, 2, 0))
+
+test_data <- data.frame(
+  id = 1:N,
+  time = observed_time,
+  event = factor(event_type, levels = c(0, 1, 2), 
+                 labels = c("중도절단", "사건1", "사건2")),
+  age = age,
+  sex = sex,
+  treatment = treatment
+)
+
+cat("사건 분포:\n")
+print(table(test_data$event))
+```
+
+# Fine-Gray 변환 및 시간분할
+
+```{r finegray-and-split}
+# Fine-Gray 변환
+fg_original <- finegray(Surv(time, event) ~ ., data = test_data, etype = "사건1")
+
+cat("원본 Fine-Gray 데이터:\n")
+cat("- 행수:", nrow(fg_original), "\n")
+cat("- 고유 가중치 수:", length(unique(fg_original$fgwt)), "\n")
+cat("- 가중치 범위:", round(range(fg_original$fgwt), 4), "\n\n")
+
+# 시간분할 적용
+max_time <- max(fg_original$fgstop)
+cuts <- seq(0, max_time, by = 5)
+cuts <- cuts[cuts < max_time]
+
+cat("절단점:", paste(round(cuts, 2), collapse = ", "), "\n")
+
+fg_split <- survSplit(Surv(fgstart, fgstop, fgstatus) ~ ., 
+                      data = fg_original,
+                      cut = cuts,
+                      episode = "interval")
+fg_split <- fg_split[order(fg_split$id, fg_split$fgstart), ]
+
+cat("분할 후:\n")
+cat("- 행수:", nrow(fg_split), "\n") 
+cat("- 확장 비율:", round(nrow(fg_split)/nrow(fg_original), 2), "배\n\n")
+```
+
+# 가중치 일관성 상세 분석
+
+```{r weight-consistency-analysis}
+# 개체별 가중치 일관성 검사
+weight_check <- fg_split %>%
+  group_by(id) %>%
+  summarise(
+    구간수 = n(),
+    고유가중치수 = length(unique(fgwt)),
+    최소가중치 = min(fgwt),
+    최대가중치 = max(fgwt),
+    가중치차이 = max(fgwt) - min(fgwt),
+    일관성 = length(unique(fgwt)) == 1,
+    # 원본사건은 별도로 조회
+    .groups = "drop"
+  )
+
+# 원본 사건 정보 추가
+weight_check <- weight_check %>%
+  left_join(test_data %>% select(id, event), by = "id")
+
+# 전체 일관성 비율
+consistency_rate <- mean(weight_check$일관성) * 100
+cat("=== 가중치 일관성 검사 결과 ===\n")
+cat("총 개체 수:", nrow(weight_check), "\n")
+cat("일관된 개체 수:", sum(weight_check$일관성), "\n")
+cat("불일치 개체 수:", sum(!weight_check$일관성), "\n")
+cat("일관성 비율:", round(consistency_rate, 1), "%\n\n")
+
+if(consistency_rate < 100) {
+  cat("🚨 가중치 불일치 문제 발견!\n\n")
+} else {
+  cat("✅ 가중치 완전 일치\n\n")
+}
+
+# 전체 가중치 일관성 요약
+kable(head(weight_check, 15), digits = 6, 
+      caption = "개체별 가중치 일관성 검사 (첫 15개)")
+```
+
+# 가중치 불일치 개체들 상세 조사
+
+```{r problematic-cases}
+# 가중치가 불일치한 개체들 찾기
+inconsistent_ids <- weight_check$id[!weight_check$일관성]
+
+if(length(inconsistent_ids) > 0) {
+  cat("=== 가중치 불일치 개체들 ===\n")
+  cat("불일치 개체 ID:", paste(head(inconsistent_ids, 10), collapse = ", "), "\n")
+  if(length(inconsistent_ids) > 10) {
+    cat("(총", length(inconsistent_ids), "개 중 처음 10개만 표시)\n")
+  }
+  cat("\n")
+  
+  # 불일치 개체들의 특성 분석
+  inconsistent_summary <- weight_check[!weight_check$일관성, ]
+  
+  cat("불일치 개체들의 특성:\n")
+  kable(head(inconsistent_summary, 10), digits = 6,
+        caption = "가중치 불일치 개체들 요약")
+  
+  cat("\n불일치 크기 분석:\n")
+  cat("- 평균 가중치 차이:", round(mean(inconsistent_summary$가중치차이), 6), "\n")
+  cat("- 최대 가중치 차이:", round(max(inconsistent_summary$가중치차이), 6), "\n")
+  cat("- 최소 가중치 차이:", round(min(inconsistent_summary$가중치차이), 6), "\n\n")
+  
+} else {
+  cat("✅ 모든 개체의 가중치가 일관됨\n")
+}
+```
+
+# 개별 불일치 케이스 상세 분석
+
+```{r detailed-case-analysis}
+if(length(inconsistent_ids) > 0) {
+  cat("=== 개별 불일치 케이스 상세 분석 ===\n\n")
+  
+  # 처음 5개 불일치 케이스 상세 조사
+  for(i in 1:min(5, length(inconsistent_ids))) {
+    prob_id <- inconsistent_ids[i]
+    cat(sprintf("--- 케이스 %d: 개체 ID %d ---\n", i, prob_id))
+    
+    # 원본 데이터에서 이 개체 정보
+    orig_info <- test_data[test_data$id == prob_id, ]
+    cat("원본 개체 정보:\n")
+    print(orig_info)
+    cat("\n")
+    
+    # Fine-Gray 원본에서 이 개체
+    fg_orig_row <- fg_original[fg_original$id == prob_id, ]
+    cat("Fine-Gray 원본 (가중치 참값):\n")
+    kable(fg_orig_row[, c("id", "fgstart", "fgstop", "fgstatus", "fgwt", "event")], 
+          digits = 6, caption = paste("개체", prob_id, "Fine-Gray 원본"))
+    
+    # 분할된 데이터에서 이 개체의 모든 구간
+    fg_split_rows <- fg_split[fg_split$id == prob_id, ]
+    cat("\n분할된 데이터 (모든 구간):\n")
+    kable(fg_split_rows[, c("id", "fgstart", "fgstop", "fgstatus", "fgwt", "interval")], 
+          digits = 6, caption = paste("개체", prob_id, "분할된 구간들"))
+    
+    # 가중치 변화 패턴 분석
+    unique_weights <- unique(fg_split_rows$fgwt)
+    cat("\n가중치 변화 패턴:\n")
+    cat("- 고유 가중치:", paste(round(unique_weights, 6), collapse = ", "), "\n")
+    cat("- 구간별 가중치:\n")
+    for(j in 1:nrow(fg_split_rows)) {
+      cat(sprintf("  구간 %d (%.1f-%.1f): %.6f\n", 
+                  fg_split_rows$interval[j],
+                  fg_split_rows$fgstart[j], 
+                  fg_split_rows$fgstop[j],
+                  fg_split_rows$fgwt[j]))
+    }
+    
+    # 원본과의 비교
+    original_weight <- fg_orig_row$fgwt
+    cat("- 원본 가중치:", round(original_weight, 6), "\n")
+    cat("- 분할 후 가중치들과 원본의 차이:\n")
+    for(weight in unique_weights) {
+      diff <- weight - original_weight
+      cat(sprintf("  %.6f - %.6f = %+.6f\n", weight, original_weight, diff))
+    }
+    cat(sprintf("\n%s\n\n", paste(rep("=", 60), collapse = "")))
+  }
+}
+```
+
+# 가중치 변화 패턴 분석
+
+```{r weight-pattern-analysis}
+if(length(inconsistent_ids) > 0) {
+  cat("=== 가중치 변화 패턴 종합 분석 ===\n")
+  
+  # 모든 불일치 케이스의 패턴 수집
+  pattern_analysis <- data.frame()
+  
+  for(prob_id in inconsistent_ids) {
+    fg_orig_weight <- fg_original$fgwt[fg_original$id == prob_id]
+    fg_split_rows <- fg_split[fg_split$id == prob_id, ]
+    
+    for(j in 1:nrow(fg_split_rows)) {
+      pattern_analysis <- rbind(pattern_analysis, data.frame(
+        개체ID = prob_id,
+        구간번호 = fg_split_rows$interval[j],
+        구간시작 = fg_split_rows$fgstart[j],
+        구간종료 = fg_split_rows$fgstop[j],
+        사건발생 = fg_split_rows$fgstatus[j],
+        원본가중치 = fg_orig_weight,
+        분할가중치 = fg_split_rows$fgwt[j],
+        가중치차이 = fg_split_rows$fgwt[j] - fg_orig_weight,
+        원본사건 = test_data$event[test_data$id == prob_id]
+      ))
+    }
+  }
+  
+  cat("가중치 변화 패턴 상세 데이터 (처음 20행):\n")
+  kable(head(pattern_analysis, 20), digits = 6,
+        caption = "가중치 불일치 패턴 상세 분석")
+  
+  # 패턴별 분석
+  cat("\n패턴 분석:\n")
+  
+  # 1. 사건 유형별 분석
+  by_event <- pattern_analysis %>%
+    group_by(원본사건) %>%
+    summarise(
+      케이스수 = n(),
+      평균가중치차이 = mean(가중치차이),
+      최대가중치차이 = max(abs(가중치차이)),
+      .groups = "drop"
+    )
+  
+  cat("사건 유형별 가중치 차이:\n")
+  kable(by_event, digits = 6, caption = "사건 유형별 가중치 차이 분석")
+  
+  # 2. 구간별 분석
+  by_interval <- pattern_analysis %>%
+    group_by(구간번호) %>%
+    summarise(
+      케이스수 = n(),
+      평균가중치차이 = mean(가중치차이),
+      최대가중치차이 = max(abs(가중치차이)),
+      .groups = "drop"
+    ) %>%
+    arrange(구간번호)
+  
+  cat("\n구간별 가중치 차이:\n")
+  kable(by_interval, digits = 6, caption = "구간별 가중치 차이 분석")
+  
+  # 3. 사건 발생 여부별 분석
+  by_event_status <- pattern_analysis %>%
+    group_by(사건발생) %>%
+    summarise(
+      케이스수 = n(),
+      평균가중치차이 = mean(가중치차이),
+      최대가중치차이 = max(abs(가중치차이)),
+      .groups = "drop"
+    )
+  
+  cat("\n사건 발생 여부별 가중치 차이:\n")
+  kable(by_event_status, digits = 6, caption = "사건 발생 여부별 가중치 차이")
+}
+```
+
+# 원인 추정 및 이론적 검토
+
+```{r theoretical-analysis}
+cat("=== 원인 분석 및 이론적 검토 ===\n\n")
+
+if(length(inconsistent_ids) > 0) {
+  cat("🔍 발견된 문제점:\n")
+  cat("1. Fine-Gray 가중치가 survSplit() 후에 변함\n") 
+  cat("2. 이는 이론적으로 발생하지 않아야 하는 현상\n")
+  cat("3. survSplit() 함수나 finegray() 함수의 구현 문제 가능성\n\n")
+  
+  cat("📋 이론적 기대치:\n")
+  cat("- Fine-Gray 가중치는 개체별로 고정값\n")
+  cat("- 시간분할은 시간 구간만 나누고 다른 속성은 보존해야 함\n")
+  cat("- 따라서 모든 구간에서 동일한 가중치를 가져야 함\n\n")
+  
+  cat("🚨 발견된 현실:\n")
+  cat("- 일부 개체에서 구간별로 다른 가중치\n")
+  cat("- 이는 Standard Error 계산에 직접적 영향\n")
+  cat("- 기존 분석 결과의 신뢰성에 의문\n\n")
+  
+} else {
+  cat("✅ 이론적 기대치와 일치:\n")
+  cat("- 모든 개체의 가중치가 구간별로 동일\n")
+  cat("- Fine-Gray 가중치가 올바르게 보존됨\n")
+  cat("- 이 경우 SE 차이는 다른 원인에 기인\n\n")
+}
+
+cat("🔬 추가 조사 필요 사항:\n")
+cat("1. survSplit() 함수의 가중치 처리 방식\n")
+cat("2. finegray() 결과와 survSplit() 결과의 정확한 비교\n") 
+cat("3. R survival 패키지의 버전별 차이\n")
+cat("4. 다른 데이터셋에서의 재현성 확인\n\n")
+```
+
+# 임시 해결책 및 권고사항
+
+```{r solutions}
+cat("=== 임시 해결책 및 권고사항 ===\n\n")
+
+if(length(inconsistent_ids) > 0) {
+  cat("🛠️ 임시 해결책:\n")
+  cat("1. 가중치 수동 교정:\n")
+  cat("   - 원본 Fine-Gray 가중치를 분할 데이터에 강제 적용\n")
+  cat("   - 각 개체의 모든 구간에 동일한 가중치 할당\n\n")
+  
+  cat("2. 대안적 분석 방법:\n") 
+  cat("   - 시간분할 없이 원본 Fine-Gray 데이터 사용\n")
+  cat("   - 다른 시간분할 함수 탐색\n")
+  cat("   - Manual time-splitting 구현\n\n")
+  
+  # 가중치 교정 함수 예시
+  cat("💻 가중치 교정 함수 예시:\n")
+  cat('correct_weights <- function(fg_split_data, fg_original_data) {\n')
+  cat('  # 원본 가중치 매핑\n') 
+  cat('  original_weights <- fg_original_data %>%\n')
+  cat('    select(id, fgwt) %>%\n')
+  cat('    rename(original_fgwt = fgwt)\n')
+  cat('  \n')
+  cat('  # 분할 데이터에 원본 가중치 적용\n')
+  cat('  corrected_data <- fg_split_data %>%\n')
+  cat('    select(-fgwt) %>%\n')
+  cat('    left_join(original_weights, by = "id") %>%\n')
+  cat('    rename(fgwt = original_fgwt)\n')
+  cat('  \n')
+  cat('  return(corrected_data)\n')
+  cat('}\n\n')
+  
+} else {
+  cat("✅ 현재 상황:\n")
+  cat("- 가중치가 올바르게 보존되어 추가 교정 불필요\n")
+  cat("- SE 차이의 원인은 다른 곳에 있음\n")
+  cat("- 기존 분석 결과 신뢰 가능\n\n")
+}
+
+cat("📊 분석 신뢰성에 미치는 영향:\n")
+if(length(inconsistent_ids) > 0) {
+  max_weight_diff <- max(weight_check$가중치차이[!weight_check$일관성])
+  cat("- 최대 가중치 차이:", round(max_weight_diff, 6), "\n")
+  if(max_weight_diff < 0.001) {
+    cat("- 영향도: 미미함 (< 0.001)\n")
+  } else if(max_weight_diff < 0.01) {
+    cat("- 영향도: 작음 (< 0.01)\n") 
+  } else {
+    cat("- 영향도: 유의함 (≥ 0.01)\n")
+  }
+} else {
+  cat("- 가중치 보존 완벽: 분석 결과 완전 신뢰 가능\n")
+}
+
+cat("\n=== 조사 완료 ===\n")
+```
+
+---
+
+**조사 완료 시점**: `r Sys.Date()`  
+**상태**: 가중치 불일치 현상의 존재 여부와 원인 규명 완료
